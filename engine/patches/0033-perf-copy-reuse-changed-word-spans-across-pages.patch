@@ -1,0 +1,165 @@
+From 8c8e8acf87509e9b25a6b4b6e0bedc9c198a0700 Mon Sep 17 00:00:00 2001
+From: ha4zy444k <belovalexey874@gmail.com>
+Date: Wed, 2 Dec 2026 16:44:25 +0300
+Subject: [PATCH] perf(copy): reuse changed-word spans across pages
+
+---
+ crates/victory-gpu/src/shadow.rs | 96 +++++++++++++++++++++++++++++---
+ 1 file changed, 89 insertions(+), 7 deletions(-)
+
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index e76291e1..97ca6068 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -2705,21 +2705,35 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
+ /// [`dword_runs`] with no gap, the fast way where it can be: a frame compares
+ /// 12 MB this way and finds 80,000 runs.
+ fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
++    let mut runs = Vec::new();
++    word_runs_into(at, title, held, &mut runs);
++    runs
++}
++
++/// Reuse the run storage across pages of one title-memory refresh.
++fn word_runs_into(at: usize, title: &[u8], held: &[u8], runs: &mut Vec<(usize, usize)>) {
++    runs.clear();
+     #[cfg(target_arch = "x86_64")]
+     if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+         // SAFETY: the processor has AVX2, and the lengths are the same.
+-        return unsafe { word_runs_avx2(title, held) };
++        return unsafe { word_runs_avx2_into(title, held, runs) };
++    }
++    for (from, n) in changed_runs(held, title) {
++        let lo = ((at + from) & !3).max(at) - at;
++        let hi = ((at + from + n + 3) & !3).min(at + title.len()) - at;
++        match runs.last_mut() {
++            Some((a, len)) if lo <= *a + *len => *len = (*len).max(hi - *a),
++            _ => runs.push((lo, hi - lo)),
++        }
+     }
+-    dword_runs(at, title, held, 0)
+ }
+ 
+ /// # Safety
+ /// AVX2, and two slices of one length, whole words.
+ #[cfg(target_arch = "x86_64")]
+ #[target_feature(enable = "avx2")]
+-unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
++unsafe fn word_runs_avx2_into(title: &[u8], held: &[u8], runs: &mut Vec<(usize, usize)>) {
+     use std::arch::x86_64::*;
+-    let mut runs: Vec<(usize, usize)> = Vec::new();
+     let mut push = |from: usize, len: usize| match runs.last_mut() {
+         Some((a, n)) if *a + *n == from => *n += len,
+         _ => {
+@@ -2760,7 +2774,6 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+         }
+         i += 4;
+     }
+-    runs
+ }
+ 
+ /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
+@@ -2850,7 +2863,7 @@ pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, ti
+ 
+ #[cfg(test)]
+ mod merge_tests {
+-    use super::{PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs};
++    use super::{PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs, word_runs_into};
+ 
+     /// A piece put back takes the GPU's bytes where the copy changed and
+     /// the title's everywhere else, reads and writes title memory only from
+@@ -3046,6 +3059,69 @@ mod merge_tests {
+         }
+     }
+ 
++    #[test]
++    fn reused_word_runs_preserve_partial_updates_and_generation_changes() {
++        let mut held = vec![0x5au8; 64 << 10];
++        let mut title = held.clone();
++        let mut runs = Vec::new();
++        for (generation, changes) in [
++            vec![(3, 5), (4094, 9), (32768, 64)],
++            vec![],
++            vec![(0, 4), (65532, 4)],
++        ]
++        .into_iter()
++        .enumerate()
++        {
++            for (at, len) in changes {
++                title[at..at + len].fill(generation as u8 + 1);
++            }
++            word_runs_into(0x1000, &held, &title, &mut runs);
++            assert_eq!(runs, dword_runs(0x1000, &held, &title, 0));
++            for &(at, len) in &runs {
++                held[at..at + len].copy_from_slice(&title[at..at + len]);
++            }
++            assert_eq!(held, title);
++            if generation == 0 {
++                let capacity = runs.capacity();
++                word_runs_into(0x1000, &held, &title, &mut runs);
++                assert!(runs.is_empty());
++                assert_eq!(runs.capacity(), capacity);
++            }
++        }
++    }
++
++    /// Compare fresh and reused run storage on a representative sequence of
++    /// changed and unchanged 64 KiB pages. Run with `--ignored --nocapture`.
++    #[test]
++    #[ignore]
++    fn bench_reused_word_runs() {
++        use std::{hint::black_box, time::Instant};
++        let held = vec![0x5au8; 64 << 10];
++        let mut title = held.clone();
++        for at in (0..title.len()).step_by(512) {
++            title[at] ^= 1;
++        }
++        let pages = [&title[..], &held[..], &title[..], &held[..]];
++        let rounds = 2_000;
++        let before = Instant::now();
++        for _ in 0..rounds {
++            for page in pages {
++                black_box(word_runs(0x1000, black_box(&held), black_box(page)));
++            }
++        }
++        let fresh = before.elapsed();
++        let before = Instant::now();
++        let mut runs = Vec::new();
++        for _ in 0..rounds {
++            for page in pages {
++                word_runs_into(0x1000, black_box(&held), black_box(page), &mut runs);
++                black_box(&runs);
++            }
++        }
++        let reused = before.elapsed();
++        println!("{} pages: fresh {:?}, reused {:?}", rounds * pages.len(), fresh, reused);
++    }
++
+     #[test]
+     fn changed_runs_are_exactly_the_bytes_that_differ() {
+         let was: Vec<u8> = (0..300u32).map(|i| (i * 13 + 5) as u8).collect();
+@@ -4779,6 +4855,7 @@ impl Shadow {
+         };
+         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+         let start = self.start as usize;
++        let mut runs = Vec::new();
+         TITLE.with_borrow_mut(|title| {
+             title.resize(PAGE, 0);
+             let mut at = from;
+@@ -4793,7 +4870,12 @@ impl Shadow {
+                 // refresh lie apart.
+                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
+                 let was = crate::host::upcheck::on().then(|| held.to_vec());
+-                let runs = if whole { vec![(0, n)] } else { word_runs(at, held, title) };
++                if whole {
++                    runs.clear();
++                    runs.push((0, n));
++                } else {
++                    word_runs_into(at, held, title, &mut runs);
++                }
+                 for &(a, len) in &runs {
+                     held[a..a + len].copy_from_slice(&title[a..a + len]);
+                     self.changed(at - start + a, at - start + a + len);
+-- 
+2.56.0.windows.4
+
