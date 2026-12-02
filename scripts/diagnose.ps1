@@ -1,7 +1,7 @@
 param(
     [ValidateRange(2, 7200)][int]$DurationSeconds = 120,
     [ValidateRange(1, 10)][int]$IntervalSeconds = 2,
-    [ValidateSet('street', 'car', 'boat', 'shooting', 'long', 'idle')][string]$Scenario = 'idle',
+    [ValidateSet('street', 'car', 'boat', 'shooting', 'long', 'idle', 'auto')][string]$Scenario = 'idle',
     [string]$CandidateDirectory,
     [string]$OutputDirectory = (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'ZAYKKO Runtime\diagnostics')
 )
@@ -10,6 +10,17 @@ $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 $output = Join-Path $OutputDirectory "$stamp-$Scenario.csv"
+$scenarios = @('interior', 'street', 'city-car', 'fast-car', 'shooting', 'aiming', 'cutscene', 'white-npc')
+$scenarioIndex = 0
+$markerHeld = $false
+if ($Scenario -eq 'auto') {
+    if (-not ('ZaykkoScenarioKeys' -as [type])) {
+        Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public static class ZaykkoScenarioKeys { [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key); }'
+    }
+    $markers = Join-Path $OutputDirectory "$stamp-markers.csv"
+    [pscustomobject]@{ Utc = (Get-Date).ToUniversalTime().ToString('o'); Scenario = $scenarios[$scenarioIndex] } |
+        Export-Csv -LiteralPath $markers -NoTypeInformation
+}
 $buildHash = $null
 if ($CandidateDirectory) {
     $engineText = Join-Path $CandidateDirectory 'engine.txt'
@@ -48,7 +59,7 @@ while ((Get-Date) -lt $end) {
     # These are process and system counters, not GPU execution time or hard-fault counts.
     [pscustomobject]@{
         Utc = $utc
-        Scenario = $Scenario
+        Scenario = $(if ($Scenario -eq 'auto') { $scenarios[$scenarioIndex] } else { $Scenario })
         RuntimeBuildSha256 = $buildHash
         DlssMode = $profile.options.dlss
         FrameGeneration = $profile.options.frameGen
@@ -77,7 +88,25 @@ while ((Get-Date) -lt $end) {
     } | Export-Csv -LiteralPath $output -NoTypeInformation -Append
     $samples++
     $remainingMs = [math]::Floor(1000 * ($IntervalSeconds - ((Get-Date) - $sampleStarted).TotalSeconds))
-    if ($remainingMs -gt 0 -and (Get-Date) -lt $end) { Start-Sleep -Milliseconds $remainingMs }
+    if ($Scenario -eq 'auto') {
+        while ($remainingMs -gt 0 -and (Get-Date) -lt $end) {
+            # F10 advances the scenario without leaving the game. Sampling
+            # during the interval catches normal short key presses.
+            $down = ([ZaykkoScenarioKeys]::GetAsyncKeyState(0x79) -band 0x8000) -ne 0
+            if ($down -and -not $markerHeld) {
+                $scenarioIndex = ($scenarioIndex + 1) % $scenarios.Count
+                [pscustomobject]@{ Utc = (Get-Date).ToUniversalTime().ToString('o'); Scenario = $scenarios[$scenarioIndex] } |
+                    Export-Csv -LiteralPath $markers -NoTypeInformation -Append
+                Write-Output "Scenario: $($scenarios[$scenarioIndex])"
+            }
+            $markerHeld = $down
+            $pause = [math]::Min(100, $remainingMs)
+            Start-Sleep -Milliseconds $pause
+            $remainingMs = [math]::Floor(1000 * ($IntervalSeconds - ((Get-Date) - $sampleStarted).TotalSeconds))
+        }
+    } elseif ($remainingMs -gt 0 -and (Get-Date) -lt $end) {
+        Start-Sleep -Milliseconds $remainingMs
+    }
 }
 
 Write-Output "$output ($samples samples)"
