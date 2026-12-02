@@ -1,0 +1,67 @@
+param(
+    [ValidateRange(2, 7200)][int]$DurationSeconds = 120,
+    [ValidateRange(1, 10)][int]$IntervalSeconds = 2,
+    [ValidateSet('street', 'car', 'boat', 'shooting', 'long', 'idle')][string]$Scenario = 'idle',
+    [string]$OutputDirectory = (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'ZAYKKO Runtime\diagnostics')
+)
+
+$ErrorActionPreference = 'Stop'
+New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
+$stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
+$output = Join-Path $OutputDirectory "$stamp-$Scenario.csv"
+$nvidia = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+$end = (Get-Date).AddSeconds($DurationSeconds)
+$samples = 0
+
+while ((Get-Date) -lt $end) {
+    $sampleStarted = Get-Date
+    $utc = (Get-Date).ToUniversalTime().ToString('o')
+    $memory = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory
+    $processes = @(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process |
+        Where-Object { $_.Name -match '^(victory|leila)(#\d+)?$' })
+    $runtime = $processes | Where-Object { $_.Name -match '^victory' } | Select-Object -First 1
+    $launcher = $processes | Where-Object { $_.Name -match '^leila' } | Select-Object -First 1
+
+    $gpuUtil = $null
+    $gpuUsed = $null
+    $gpuTotal = $null
+    if ($nvidia) {
+        $gpuLine = & $nvidia.Source --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1
+        if ($gpuLine -match '^\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)') {
+            $gpuUtil = [int]$Matches[1]
+            $gpuUsed = [int]$Matches[2]
+            $gpuTotal = [int]$Matches[3]
+        }
+    }
+
+    # These are process and system counters, not GPU execution time or hard-fault counts.
+    [pscustomobject]@{
+        Utc = $utc
+        Scenario = $Scenario
+        RuntimePid = $runtime.IDProcess
+        RuntimeCpuPercentOfOneCore = $runtime.PercentProcessorTime
+        RuntimeWorkingSetMiB = $(if ($runtime) { [math]::Round($runtime.WorkingSet / 1MB, 1) })
+        RuntimePrivateMiB = $(if ($runtime) { [math]::Round($runtime.PrivateBytes / 1MB, 1) })
+        RuntimeReadMiBps = $(if ($runtime) { [math]::Round($runtime.IOReadBytesPersec / 1MB, 2) })
+        RuntimeWriteMiBps = $(if ($runtime) { [math]::Round($runtime.IOWriteBytesPersec / 1MB, 2) })
+        RuntimePageFaultsPerSec = $runtime.PageFaultsPersec
+        LauncherPid = $launcher.IDProcess
+        LauncherCpuPercentOfOneCore = $launcher.PercentProcessorTime
+        LauncherWorkingSetMiB = $(if ($launcher) { [math]::Round($launcher.WorkingSet / 1MB, 1) })
+        AvailablePhysicalMiB = $memory.AvailableMBytes
+        SystemCommitMiB = [math]::Round($memory.CommittedBytes / 1MB, 1)
+        SystemCommitLimitMiB = [math]::Round($memory.CommitLimit / 1MB, 1)
+        SystemPageReadsPerSec = $memory.PageReadsPersec
+        GpuUtilPercentSystemWide = $gpuUtil
+        GpuDedicatedUsedMiBSystemWide = $gpuUsed
+        GpuDedicatedTotalMiB = $gpuTotal
+        RenderedFps = $null
+        DisplayedFps = $null
+        GeneratedFps = $null
+    } | Export-Csv -LiteralPath $output -NoTypeInformation -Append
+    $samples++
+    $remainingMs = [math]::Floor(1000 * ($IntervalSeconds - ((Get-Date) - $sampleStarted).TotalSeconds))
+    if ($remainingMs -gt 0 -and (Get-Date) -lt $end) { Start-Sleep -Milliseconds $remainingMs }
+}
+
+Write-Output "$output ($samples samples)"
