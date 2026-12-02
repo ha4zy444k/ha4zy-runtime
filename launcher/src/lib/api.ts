@@ -66,7 +66,7 @@ export type Update = { version: string; notes: string; url: string; size: number
 export type Gpu = { name: string; vramMb: number; vendor: string };
 
 export type Report = {
-  specs: { cpu: string; threads: number; ramMb: number; gpu: Gpu | null; os: string; osBuild: number };
+  specs: { cpu: string; threads: number; ramMb: number; gpu: Gpu | null; os: string; osBuild: number; display: [number, number] | null };
   estimate: {
     score: number;
     label: string;

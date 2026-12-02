@@ -24,6 +24,8 @@ pub struct Specs {
     pub gpu: Option<Gpu>,
     pub os: String,
     pub os_build: u32,
+    /// Physical pixels of the primary desktop output, when DXGI reports it.
+    pub display: Option<[u32; 2]>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -113,6 +115,28 @@ fn gpu() -> Option<Gpu> {
     best
 }
 
+fn display_size() -> Option<[u32; 2]> {
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    let mut fallback = None;
+    for adapter_index in 0.. {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(adapter_index) }) else { break };
+        for output_index in 0.. {
+            let Ok(output) = (unsafe { adapter.EnumOutputs(output_index) }) else { break };
+            let Ok(desc) = (unsafe { output.GetDesc() }) else { continue };
+            if !desc.AttachedToDesktop.as_bool() { continue; }
+            let area = desc.DesktopCoordinates;
+            let (width, height) = (area.right - area.left, area.bottom - area.top);
+            if width <= 0 || height <= 0 { continue; }
+            let size = [width as u32, height as u32];
+            if area.left <= 0 && area.right > 0 && area.top <= 0 && area.bottom > 0 {
+                return Some(size);
+            }
+            fallback.get_or_insert(size);
+        }
+    }
+    fallback
+}
+
 pub fn specs() -> Specs {
     let (os, os_build) = os_info();
     Specs {
@@ -122,6 +146,7 @@ pub fn specs() -> Specs {
         gpu: gpu(),
         os,
         os_build,
+        display: display_size(),
     }
 }
 
@@ -289,6 +314,7 @@ mod tests {
             gpu: Some(Gpu { name: gpu.into(), vram_mb: vram, vendor: "NVIDIA".into() }),
             os: "Windows 11".into(),
             os_build: 26200,
+            display: Some([2560, 1440]),
         }
     }
 

@@ -102,6 +102,19 @@ export function Settings({
   const set = (patch: Partial<Options>) => onChange({ ...o, ...patch });
   const setG = (patch: Partial<Graphics>) => onChange({ ...o, preset: "custom", graphics: { ...g, ...patch } });
   const e = report?.estimate;
+  const display = report?.specs.display;
+  const nativeMode = display?.[0] === 1920 && display[1] === 1080 ? "1080"
+    : display?.[0] === 2560 && display[1] === 1440 ? "1440"
+    : display?.[0] === 3840 && display[1] === 2160 ? "4k" : null;
+  const selectedResolution = o.resolution === "native" && nativeMode ? "native"
+    : o.resolution === "native" ? "1080"
+    : o.console === "series-s" ? "1080" : o.resolution;
+  const resolutionHint = selectedResolution === "1080"
+    ? "Рекомендуется для RTX 4060: выход 1080p, DLSS Quality строит сцену примерно в 720p. Требуется перезапуск игры."
+    : selectedResolution === "1440" || selectedResolution === "1080to1440"
+      ? "Выход 1440p через профиль Series X. Требуется перезапуск игры."
+      : selectedResolution === "4k" ? "Выход 4K через профиль Series X; нагрузка значительно выше. Требуется перезапуск игры."
+      : `Нативное разрешение монитора ${display ? `${display[0]}×${display[1]}` : "не определено"}. Требуется перезапуск игры.`;
   const pct = (v: number) => `${Math.round(v * 100)}%`;
 
   return (
@@ -206,22 +219,19 @@ export function Settings({
                     </div>
                   </Card>
                   <Card title="Resolution and upscaling">
-                    <Row title="Console profile" hint="Series S is faster. Series X is sharper.">
-                      <Choice value={o.console} onChange={(v) => set({ console: v })} options={[{ value: "series-s", label: "Series S" }, { value: "series-x", label: "Series X" }]} />
+                    <Row title="Разрешение экрана" hint={resolutionHint}>
+                      <Choice
+                        value={selectedResolution}
+                        onChange={(v) => set({ resolution: v, console: v === "1080" || (v === "native" && nativeMode === "1080") ? "series-s" : "series-x" })}
+                        options={[
+                          { value: "1080", label: "1920×1080 ★" },
+                          { value: "1440", label: "2560×1440" },
+                          { value: "4k", label: "3840×2160" },
+                          { value: "native", label: display ? `Нативное ${display[0]}×${display[1]}` : "Нативное", disabled: !nativeMode },
+                          ...(selectedResolution === "1080to1440" ? [{ value: "1080to1440", label: "1080→1440 (старый режим)" }] : []),
+                        ]}
+                      />
                     </Row>
-                    {o.console === "series-x" && (
-                      <Row title="Output resolution">
-                        <Choice
-                          value={o.resolution}
-                          onChange={(v) => set({ resolution: v })}
-                          options={[
-                            { value: "1080to1440", label: "1080p to 1440p" },
-                            { value: "1440", label: "1440p" },
-                            { value: "4k", label: "4K" },
-                          ]}
-                        />
-                      </Row>
-                    )}
                     <Row title="DLSS" hint={rtx ? "Quality is the best balance." : "Needs an NVIDIA RTX card."}>
                       <Choice
                         value={rtx ? o.dlss : "off"}

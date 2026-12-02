@@ -109,6 +109,62 @@ pub fn wants_dlss(cfg: &Config, specs: &system::Specs) -> bool {
     cfg.options.dlss != "off" && specs.gpu.as_ref().is_some_and(|g| g.vendor == "NVIDIA")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputProfile { SeriesS1080, SeriesX1440, SeriesX1080To1440, SeriesX4K }
+
+fn output_profile(resolution: &str, console: &str, display: Option<[u32; 2]>) -> OutputProfile {
+    match resolution {
+        "1080" => return OutputProfile::SeriesS1080,
+        "native" => match display {
+            Some([1920, 1080]) => return OutputProfile::SeriesS1080,
+            Some([2560, 1440]) => return OutputProfile::SeriesX1440,
+            Some([3840, 2160]) => return OutputProfile::SeriesX4K,
+            // A monitor may change after this preference was saved. Use the
+            // known 1080p output instead of accidentally selecting 4K.
+            _ => return OutputProfile::SeriesS1080,
+        },
+        _ => {},
+    }
+    // Legacy configurations stored "1440" even with Series S. That value
+    // never selected 1440p, so retain their actual 1080p output until the
+    // user chooses a new resolution in the UI.
+    if console == "series-s" { return OutputProfile::SeriesS1080; }
+    match resolution {
+        "1440" => OutputProfile::SeriesX1440,
+        "1080to1440" => OutputProfile::SeriesX1080To1440,
+        _ => OutputProfile::SeriesX4K,
+    }
+}
+
+impl OutputProfile {
+    fn console(self) -> &'static str {
+        match self { Self::SeriesS1080 => "series-s", _ => "series-x" }
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn supported_outputs_and_native_display() {
+        assert_eq!(output_profile("1080", "series-x", None), OutputProfile::SeriesS1080);
+        assert_eq!(output_profile("1440", "series-x", None), OutputProfile::SeriesX1440);
+        assert_eq!(output_profile("4k", "series-x", None), OutputProfile::SeriesX4K);
+        assert_eq!(output_profile("native", "series-s", Some([2560, 1440])), OutputProfile::SeriesX1440);
+        assert_eq!(output_profile("native", "series-x", Some([1920, 1080])), OutputProfile::SeriesS1080);
+        assert_eq!(output_profile("native", "series-s", Some([3840, 2160])), OutputProfile::SeriesX4K);
+    }
+
+    #[test]
+    fn old_series_s_config_keeps_its_real_1080p_output() {
+        assert_eq!(output_profile("1440", "series-s", Some([2560, 1440])), OutputProfile::SeriesS1080);
+        assert_eq!(output_profile("1080to1440", "series-x", None), OutputProfile::SeriesX1080To1440);
+        assert_eq!(output_profile("native", "series-s", Some([1600, 900])), OutputProfile::SeriesS1080);
+        assert_eq!(output_profile("native", "series-x", None), OutputProfile::SeriesS1080);
+    }
+}
+
 pub fn environment(cfg: &Config, specs: &system::Specs) -> Vec<(String, String)> {
     let o = &cfg.options;
     let mut env: Vec<(String, String)> = BASE.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
@@ -147,12 +203,10 @@ pub fn environment(cfg: &Config, specs: &system::Specs) -> Vec<(String, String)>
     }
     // Story saves written out as readable JSON as the game loads and writes them.
     set("VICTORY_SAVE_CAPTURE", cfg.install_dir.join("saves-json").to_string_lossy().into_owned());
-    if o.console == "series-x" {
-        match o.resolution.as_str() {
-            "1440" => set("VICTORY_NATIVE_1440P", "1".into()),
-            "1080to1440" => set("VICTORY_RENDER_1080P", "1".into()),
-            _ => {}
-        }
+    match output_profile(&o.resolution, &o.console, specs.display) {
+        OutputProfile::SeriesX1440 => set("VICTORY_NATIVE_1440P", "1".into()),
+        OutputProfile::SeriesX1080To1440 => set("VICTORY_RENDER_1080P", "1".into()),
+        _ => {},
     }
     let sl = streamline_dir(cfg);
     let dlss = wants_dlss(cfg, specs) && download::streamline_ready(&sl);
@@ -272,7 +326,7 @@ fn play(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs, g
         cmd.arg("run")
             .arg(game_dir.join(GAME_EXE))
             .arg("--console")
-            .arg(&cfg.options.console)
+            .arg(output_profile(&cfg.options.resolution, &cfg.options.console, specs.display).console())
             .arg("--execute")
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(err));
