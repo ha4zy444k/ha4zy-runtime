@@ -38,6 +38,17 @@ powershell -ExecutionPolicy Bypass -File .\scripts\analyze-runtime-log.ps1
 
 Keep the current 1440p, DLSS Quality, FG x2 and graphics settings for ordinary play. Temporarily disable FG only for repeatable A/B engineering runs, and restore it afterward. The candidate build has not been installed over the working launcher or game.
 
+## Verification on 2026-12-02
+
+- Clean Leila patch application: 32/32 patches, no conflicts.
+- `cargo build --release --locked -p victory`: passed; `victory.exe --version` reports 0.1.0.
+- `cargo test --locked -p victory-hle -p victory-gpu -p victory-shader`: passed. Separate results: HLE 190 passed/3 ignored, GPU 475 passed/37 ignored, shader 311 passed/20 ignored.
+- Launcher `cargo test --locked`: 6 passed/1 ignored. `npm run build` and `npm run release`: passed.
+- `scripts/test-diagnostics.ps1`: passed. A four-second idle sampler run produced two rows and correctly left frame-type FPS empty; the parser extracted 513 gameplay host windows and 2,796 base frame-time windows from the existing log.
+- Candidate binaries were built in ignored output directories only. Candidate engine SHA-256: `44A8BB29F166BE6F7E969C9A7D14ACADF01532F290CE1AA9292334750C58E1A5`; candidate launcher SHA-256: `4DD6D8F9039EB38C363E5387CA1721DA20516216E79F073D1694EA4E60F3743B`.
+
+No gameplay or launcher-to-game integration run was made with the candidate. The original installation and launcher remain unchanged. No game FPS improvement is established.
+
 ## Request to the Leila author
 
 > I am developing a GPL-compatible Leila fork from your public repository. Your `engine/BASE` pins `VIctory-NVIDIA` commit `9300875049fe674708747f12e1a5939344906de7`, but its upstream URL currently returns a DMCA takedown. Could you identify an authorized source or provide a lawful source release of that exact base commit, including its license and build dependencies, and clarify whether distributing a derived runtime built from it is permitted? I will not redistribute game files, proprietary shader blobs, or third-party SDK binaries in the source repository.
