@@ -115,7 +115,7 @@ export default function App() {
   return (
     <MotionConfig reducedMotion="never">
       <div className="relative flex h-screen select-none flex-col overflow-hidden text-[var(--fg)]">
-        <Backdrop />
+        <Backdrop running={status.state === "running"} />
         <ButtonEffects />
         <TitleBar />
         <div className="relative z-10 flex min-h-0 flex-1">

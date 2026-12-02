@@ -4,12 +4,15 @@ const BACKGROUND = "#140a1e";
 const ACCENT = "#ff7a5c";
 const PINK = "#ff4f9a";
 
-export function Backdrop() {
+export function Backdrop({ running }: { running: boolean }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     document.documentElement.dataset.motion = "full";
   }, []);
   useEffect(() => {
+    // The launcher stays open while the game runs. Keep its last frame, but stop
+    // submitting canvas work to the same GPU until the game has closed.
+    if (running) return;
     const el = canvas.current,
       ctx = el?.getContext("2d");
     if (!el || !ctx) return;
@@ -122,7 +125,7 @@ export function Backdrop() {
       document.removeEventListener("visibilitychange", start);
       window.removeEventListener("focus", start);
     };
-  }, []);
+  }, [running]);
   return (
     <div className="cosmos" aria-hidden="true" style={{ background: BACKGROUND }}>
       <div
