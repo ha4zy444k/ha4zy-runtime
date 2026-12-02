@@ -6,3 +6,36 @@ launcher/src-tauri/resources/engine/
 engine/work/
 *.log
 launcher/src/assets/local/
+
+# Local installs, game data, shader/pipeline caches and user state.
+/cache/
+/data/
+/home/
+/logs/
+/saves-json/
+/bindings.ini
+*.jsav
+*.sav
+*.rpf
+*.pak
+*.dxil
+*.dxbc
+*.cso
+*.pso
+*.cache
+*.dmp
+*.mdmp
+
+# Runtime and SDK binaries belong in ignored build outputs, never source commits.
+*.exe
+*.dll
+*.pdb
+*.ilk
+
+# Local secrets.
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
