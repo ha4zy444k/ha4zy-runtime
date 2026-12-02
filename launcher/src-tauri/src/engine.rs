@@ -26,7 +26,40 @@ pub fn translator() -> Option<String> {
 }
 
 pub fn dir(install: &Path) -> PathBuf {
+    // A marked development candidate keeps its engine beside the launcher.
+    // Its marker must match the embedded engine hash, so an unrelated file
+    // cannot redirect normal Leila installs or an older candidate.
+    if let Some(local) = std::env::current_exe().ok().and_then(|exe| development_dir(&exe, version().as_deref())) {
+        return local;
+    }
     install.join("engine")
+}
+
+fn development_dir(exe: &Path, expected: Option<&str>) -> Option<PathBuf> {
+    let expected = expected?;
+    let parent = exe.parent()?;
+    let marker = std::fs::read_to_string(parent.join("zaykko-development-build.txt")).ok()?;
+    (marker.trim() == expected).then(|| parent.join("engine"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marked_candidate_isolated_from_installed_engine() {
+        let parent = std::env::temp_dir().join(format!("zaykko-engine-test-{}", std::process::id()));
+        std::fs::create_dir_all(&parent).unwrap();
+        let exe = parent.join("leila.exe");
+        let marker = parent.join("zaykko-development-build.txt");
+        std::fs::write(&marker, "abc\n").unwrap();
+        assert_eq!(development_dir(&exe, Some("abc")), Some(parent.join("engine")));
+        assert_eq!(development_dir(&exe, Some("other")), None);
+        assert_eq!(development_dir(&exe, None), None);
+        std::fs::remove_file(marker).unwrap();
+        assert_eq!(development_dir(&exe, Some("abc")), None);
+        std::fs::remove_dir(parent).unwrap();
+    }
 }
 
 pub fn exe(install: &Path) -> PathBuf {
