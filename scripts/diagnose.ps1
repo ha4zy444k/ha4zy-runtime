@@ -2,6 +2,7 @@ param(
     [ValidateRange(2, 7200)][int]$DurationSeconds = 120,
     [ValidateRange(1, 10)][int]$IntervalSeconds = 2,
     [ValidateSet('street', 'car', 'boat', 'shooting', 'long', 'idle')][string]$Scenario = 'idle',
+    [string]$CandidateDirectory,
     [string]$OutputDirectory = (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'ZAYKKO Runtime\diagnostics')
 )
 
@@ -9,6 +10,16 @@ $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 $output = Join-Path $OutputDirectory "$stamp-$Scenario.csv"
+$buildHash = $null
+if ($CandidateDirectory) {
+    $engineText = Join-Path $CandidateDirectory 'engine.txt'
+    if (!(Test-Path -LiteralPath $engineText)) { throw "Candidate engine.txt missing: $engineText" }
+    $lines = @(Get-Content -LiteralPath $engineText)
+    if ($lines.Count -lt 2 -or $lines[1] -notmatch '^[0-9a-fA-F]{64}$') { throw 'Candidate engine hash is invalid' }
+    $buildHash = $lines[1].ToLowerInvariant()
+}
+$profilePath = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'Leila\config.json'
+$profile = if (Test-Path -LiteralPath $profilePath) { Get-Content -LiteralPath $profilePath -Raw | ConvertFrom-Json } else { $null }
 $nvidia = Get-Command nvidia-smi -ErrorAction SilentlyContinue
 $end = (Get-Date).AddSeconds($DurationSeconds)
 $samples = 0
@@ -38,6 +49,11 @@ while ((Get-Date) -lt $end) {
     [pscustomobject]@{
         Utc = $utc
         Scenario = $Scenario
+        RuntimeBuildSha256 = $buildHash
+        DlssMode = $profile.options.dlss
+        FrameGeneration = $profile.options.frameGen
+        FrameGenerationMultiplier = $profile.options.frameGenX
+        Resolution = $profile.options.resolution
         RuntimePid = $runtime.IDProcess
         RuntimeCpuPercentOfOneCore = $runtime.PercentProcessorTime
         RuntimeWorkingSetMiB = $(if ($runtime) { [math]::Round($runtime.WorkingSet / 1MB, 1) })
