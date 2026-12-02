@@ -1,0 +1,60 @@
+From cebe095770153e082974f43b5ee6e04b7aed2e52 Mon Sep 17 00:00:00 2001
+From: ha4zy444k <belovalexey874@gmail.com>
+Date: Wed, 2 Dec 2026 17:12:18 +0300
+Subject: [PATCH] test(perf): count refresh lookup reuse
+
+---
+ crates/victory-gpu/src/host.rs | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index ca27e568..5b4c0b9e 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -8745,6 +8745,10 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
+ /// Since the last frame-rate line: flushes of refreshes, their refreshes,
+ /// those known to copy nothing, and those done on several threads.
+ static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
++/// Refresh requests, requests covered by an ahead range, and requests that
++/// reuse the preceding copy's lookup. Counted only in diagnostic builds.
++#[cfg(feature = "diagnostics")]
++static REFRESH_LOOKUPS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+ 
+ /// Since the last frame-rate line, nanoseconds of the submitting thread
+ /// around its submissions ([`Host::send_late`]): after one is sent, its
+@@ -8856,6 +8860,11 @@ fn split_line(frames: f64) {
+     let a: Vec<f64> = crate::watch::asks().iter().map(|&n| n as f64 / frames).collect();
+     let h: Vec<f64> = crate::draw::HEAP_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
+     let s: Vec<f64> = crate::shadow::send_stats().iter().map(|&n| n as f64 / frames).collect();
++    let lookups: [f64; 3] = std::array::from_fn(|i| REFRESH_LOOKUPS[i].swap(0, Ordering::Relaxed) as f64 / frames);
++    tracing::info!(
++        "refresh requests per frame: {:.0}; covered by an earlier range {:.0}; adjacent-copy lookup reused {:.0}; remaining hash lookups {:.0}",
++        lookups[0], lookups[1], lookups[2], lookups[0] - lookups[1] - lookups[2]
++    );
+     if e[0] > 0.0 {
+         tracing::info!(
+             "asked early by a thread of its own per frame: {:.0} pieces of 2 MiB, {:.1} ms (VICTORY_ASK_EARLY)",
+@@ -9286,14 +9295,20 @@ impl Batch {
+     }
+ 
+     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
++        #[cfg(feature = "diagnostics")]
++        REFRESH_LOOKUPS[0].fetch_add(1, Ordering::Relaxed);
+         let end = address + len;
+         let key = std::sync::Arc::as_ptr(shadow) as usize;
+         if !self.ahead.is_empty() && self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
++            #[cfg(feature = "diagnostics")]
++            REFRESH_LOOKUPS[1].fetch_add(1, Ordering::Relaxed);
+             return;
+         }
+         if let Some((last, at)) = self.last_refresh
+             && last == key
+         {
++            #[cfg(feature = "diagnostics")]
++            REFRESH_LOOKUPS[2].fetch_add(1, Ordering::Relaxed);
+             let r = &mut self.refreshes[at];
+             (r.1, r.2) = (r.1.min(address), r.2.max(end));
+             return;
+-- 
+2.56.0.windows.4
+
