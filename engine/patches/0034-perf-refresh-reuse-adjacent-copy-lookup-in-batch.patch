@@ -1,0 +1,173 @@
+From cb7c1e16fa78bb9c07c2fa753d239ac823ba3907 Mon Sep 17 00:00:00 2001
+From: ha4zy444k <belovalexey874@gmail.com>
+Date: Wed, 2 Dec 2026 17:11:30 +0300
+Subject: [PATCH] perf(refresh): reuse adjacent copy lookup in batch
+
+---
+ crates/victory-gpu/src/host.rs | 106 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 104 insertions(+), 2 deletions(-)
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index ea37a1eb..ca27e568 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -8959,6 +8959,9 @@ struct Batch {
+     /// for every refresh of a submission was tens of millions of
+     /// comparisons a frame.
+     index: ByCopy<usize>,
++    /// Consecutive refreshes often name the same copy. Its index is valid
++    /// until a flush or a write removes a pending refresh.
++    last_refresh: Option<(usize, usize)>,
+     /// Staging buffers (by address) refreshed since the last title write,
+     /// or due to be.
+     textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+@@ -9224,6 +9227,7 @@ impl Batch {
+     fn give_back(mut self) {
+         self.refreshes.clear();
+         self.index.clear();
++        self.last_refresh = None;
+         self.textures.clear();
+         self.due.clear();
+         self.placed.clear();
+@@ -9284,17 +9288,27 @@ impl Batch {
+     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+         let end = address + len;
+         let key = std::sync::Arc::as_ptr(shadow) as usize;
+-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
++        if !self.ahead.is_empty() && self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
++            return;
++        }
++        if let Some((last, at)) = self.last_refresh
++            && last == key
++        {
++            let r = &mut self.refreshes[at];
++            (r.1, r.2) = (r.1.min(address), r.2.max(end));
+             return;
+         }
+         match self.index.get(&key) {
+             Some(&at) => {
+                 let r = &mut self.refreshes[at];
+                 (r.1, r.2) = (r.1.min(address), r.2.max(end));
++                self.last_refresh = Some((key, at));
+             }
+             None => {
+-                self.index.insert(key, self.refreshes.len());
++                let at = self.refreshes.len();
++                self.index.insert(key, at);
+                 self.refreshes.push((shadow.clone(), address, end));
++                self.last_refresh = Some((key, at));
+             }
+         }
+     }
+@@ -9310,6 +9324,7 @@ impl Batch {
+         let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
+             return;
+         };
++        self.last_refresh = None;
+         let (shadow, from, to) = self.refreshes.swap_remove(at);
+         // The last entry took its place.
+         if let Some(moved) = self.refreshes.get(at) {
+@@ -9546,6 +9561,7 @@ impl Batch {
+     fn flush(&mut self) {
+         self.refresh_textures();
+         self.index.clear();
++        self.last_refresh = None;
+         if self.refreshes.is_empty() {
+             return;
+         }
+@@ -11953,6 +11969,92 @@ mod refresh_tests {
+     const PAGE: usize = 64 << 10;
+     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+ 
++    #[test]
++    fn adjacent_refreshes_merge_without_losing_other_copies() {
++        let a = Shadow::unbacked(0x10000, std::ptr::null_mut(), PAGE as u64, false);
++        let b = Shadow::unbacked(0x20000, std::ptr::null_mut(), PAGE as u64, false);
++        let mut batch = Batch::default();
++        batch.add(&a, 0x10100, 0x100);
++        batch.add(&a, 0x10400, 0x200);
++        batch.add(&b, 0x20100, 0x100);
++        batch.add(&a, 0x10800, 0x100);
++        assert_eq!(batch.refreshes.len(), 2);
++        assert_eq!((batch.refreshes[0].1, batch.refreshes[0].2), (0x10100, 0x10900));
++        assert_eq!((batch.refreshes[1].1, batch.refreshes[1].2), (0x20100, 0x20200));
++        assert_eq!(batch.last_refresh, Some((Arc::as_ptr(&a) as usize, 0)));
++    }
++
++    #[test]
++    fn a_write_boundary_invalidates_the_cached_refresh_index() {
++        let at = title(PAGE, false);
++        // SAFETY: this test owns a committed page of title memory.
++        unsafe { std::ptr::write_bytes(at as *mut u8, 0x5a, PAGE) };
++        let mut data = vec![0u8; PAGE];
++        let shadow = Shadow::unbacked(at as u64, data.as_mut_ptr(), PAGE as u64, false);
++        let mut batch = Batch::default();
++        batch.add(&shadow, at, 64);
++        batch.flush_one(&shadow);
++        assert_eq!(&data[..64], &[0x5a; 64]);
++        assert!(batch.last_refresh.is_none());
++        // SAFETY: same test-owned page, after the first refresh.
++        unsafe { std::ptr::write_bytes((at + 64) as *mut u8, 0xa5, 64) };
++        batch.add(&shadow, at + 64, 64);
++        batch.flush_one(&shadow);
++        assert_eq!(&data[..64], &[0x5a; 64]);
++        assert_eq!(&data[64..128], &[0xa5; 64]);
++    }
++
++    /// Old two-lookups-per-refresh path against the cached consecutive-copy
++    /// path, with the same clustered requests. `--ignored --nocapture`.
++    #[test]
++    #[ignore]
++    fn bench_adjacent_refresh_lookup() {
++        use std::{hint::black_box, time::Instant};
++        let copies: Vec<_> = (0..128).map(|i| Shadow::unbacked((i * PAGE) as u64, std::ptr::null_mut(), PAGE as u64, false)).collect();
++        let requests: Vec<_> = (0..64).flat_map(|_| (0..copies.len()).flat_map(|i| (0..4).map(move |part| (i, part)))).collect();
++        let old = || {
++            let mut batch = Batch::default();
++            for &(i, part) in &requests {
++                let shadow = &copies[i];
++                let address = i * PAGE + part * 64;
++                let end = address + 64;
++                let key = Arc::as_ptr(shadow) as usize;
++                if batch.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
++                    continue;
++                }
++                match batch.index.get(&key) {
++                    Some(&at) => {
++                        let r = &mut batch.refreshes[at];
++                        (r.1, r.2) = (r.1.min(address), r.2.max(end));
++                    }
++                    None => {
++                        batch.index.insert(key, batch.refreshes.len());
++                        batch.refreshes.push((shadow.clone(), address, end));
++                    }
++                }
++            }
++            black_box(batch.refreshes.len());
++        };
++        let new = || {
++            let mut batch = Batch::default();
++            for &(i, part) in &requests {
++                batch.add(&copies[i], i * PAGE + part * 64, 64);
++            }
++            black_box(batch.refreshes.len());
++        };
++        let mut old_times = Vec::new();
++        let mut new_times = Vec::new();
++        for trial in 0..15 {
++            let timed = |f: &dyn Fn()| { let at = Instant::now(); f(); at.elapsed().as_secs_f64() * 1e3 };
++            if trial % 2 == 0 { old_times.push(timed(&old)); new_times.push(timed(&new)); }
++            else { new_times.push(timed(&new)); old_times.push(timed(&old)); }
++        }
++        old_times.sort_by(f64::total_cmp);
++        new_times.sort_by(f64::total_cmp);
++        println!("{} refresh requests, old median {:.3} ms [{:.3}, {:.3}], new median {:.3} ms [{:.3}, {:.3}]",
++            requests.len(), old_times[7], old_times[0], old_times[14], new_times[7], new_times[0], new_times[14]);
++    }
++
+     /// Title memory for the tests (never given back: copies of it stay in
+     /// the guards): write-watched, or a view of a section.
+     fn title(len: usize, view: bool) -> usize {
+-- 
+2.56.0.windows.4
+
