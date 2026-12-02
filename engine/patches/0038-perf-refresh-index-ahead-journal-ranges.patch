@@ -1,0 +1,150 @@
+From 456779491982a1f1fab8a7a3b2d31141bd32b79b Mon Sep 17 00:00:00 2001
+From: ha4zy444k <belovalexey874@gmail.com>
+Date: Wed, 2 Dec 2026 21:30:06 +0300
+Subject: [PATCH] perf(refresh): index ahead journal ranges
+
+---
+ crates/victory-gpu/src/watch.rs | 85 ++++++++++++++++++++++++++++++---
+ 1 file changed, 78 insertions(+), 7 deletions(-)
+
+diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
+index 763311a3..3ea09ee8 100644
+--- a/crates/victory-gpu/src/watch.rs
++++ b/crates/victory-gpu/src/watch.rs
+@@ -55,6 +55,23 @@ fn parts_on() -> bool {
+ }
+ 
+ impl Journal {
++    /// Keep only ranges that extend coverage beyond every earlier start.
++    /// No disjoint or merely touching ranges are joined: a query spanning
++    /// two independent kernel askings still takes the existing slow path.
++    fn set_ahead(&mut self, mut ranges: Vec<(usize, usize)>) {
++        ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
++        let mut greatest = 0;
++        ranges.retain(|&(_, end)| {
++            if end <= greatest { false } else { greatest = end; true }
++        });
++        self.ahead = ranges;
++    }
++
++    fn ahead_covers(&self, first: usize, last: usize) -> bool {
++        let before = self.ahead.partition_point(|&(start, _)| start <= first);
++        before > 0 && self.ahead[before - 1].1 >= last
++    }
++
+     /// Page `page` was found written by asking `now`: the parts in `parts`
+     /// (a bit each). The asking that found it written before (0: none).
+     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+@@ -362,7 +379,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+     note_hot(&written);
+     let mut j = journal_mut();
+     j.ahead_asked = next_asking();
+-    j.ahead = asked;
++    j.set_ahead(asked);
+     let now = j.ahead_asked;
+     for (page, parts) in written {
+         j.note(page, parts, now);
+@@ -587,7 +604,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
+         j.note(page, parts, now);
+     }
+     j.kept = !ahead.is_empty();
+-    j.ahead = ahead;
++    j.set_ahead(ahead);
+ }
+ 
+ /// The submission's one asking stands no longer: its refreshes are done,
+@@ -660,9 +677,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written:
+ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+     let j = journal();
+-    j.ahead
+-        .iter()
+-        .any(|&(a, b)| a <= first && last <= b)
++    j.ahead_covers(first, last)
+         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+ }
+ 
+@@ -681,7 +696,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
+     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+     // Asked ahead with the submission's other ranges: the journal has it.
+-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
++    let ahead = |j: &Journal| j.ahead_covers(first, last).then(|| (j.ahead_asked, of(j)));
+     if let Some(known) = ahead(&journal()) {
+         return Some(known);
+     }
+@@ -773,7 +788,7 @@ impl JournalRead {
+             crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+         }
+         let j = &self.0;
+-        if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
++        if !known && !j.ahead_covers(first, last) {
+             return false;
+         }
+         let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+@@ -3286,6 +3301,62 @@ pub(crate) mod test_books {
+ mod parts_tests {
+     use super::*;
+ 
++    fn empty_journal() -> Journal {
++        Journal {
++            written: BTreeMap::new(),
++            parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
++            ahead: Vec::new(),
++            ahead_asked: 0,
++            kept: false,
++        }
++    }
++
++    #[test]
++    fn indexed_ahead_matches_containment_without_joining_askings() {
++        let ranges = vec![(40, 50), (10, 30), (11, 12), (20, 35), (70, 80), (50, 60), (10, 25)];
++        let mut j = empty_journal();
++        j.set_ahead(ranges.clone());
++        for first in 0..90 {
++            for last in first..=90 {
++                let expected = ranges.iter().any(|&(a, b)| a <= first && last <= b);
++                assert_eq!(j.ahead_covers(first, last), expected, "[{first}, {last})");
++            }
++        }
++        assert!(!j.ahead_covers(49, 51)); // Touching askings remain separate.
++        assert!(!j.ahead_covers(29, 37)); // Overlap does not imply one covering range.
++    }
++
++    #[test]
++    #[ignore = "manual Release microbenchmark"]
++    fn ahead_containment_microbenchmark() {
++        use std::hint::black_box;
++        use std::time::Instant;
++        let ranges: Vec<_> = (0..8192).map(|i| (i * 16, i * 16 + 8)).collect();
++        let mut j = empty_journal();
++        j.set_ahead(ranges.clone());
++        for clean in [0, 50, 85, 95, 100] {
++            let queries: Vec<_> = (0..8192).map(|i| {
++                if i % 100 < clean { (i * 16 + 2, i * 16 + 6) }
++                else { (i * 16 + 9, i * 16 + 12) }
++            }).collect();
++            let mut linear = Vec::new();
++            let mut indexed = Vec::new();
++            for _ in 0..5 {
++                let start = Instant::now();
++                let old = queries.iter().filter(|&&(a, b)| ranges.iter().any(|&(x, y)| x <= a && b <= y)).count();
++                linear.push(start.elapsed());
++                let start = Instant::now();
++                let new = queries.iter().filter(|&&(a, b)| j.ahead_covers(a, b)).count();
++                indexed.push(start.elapsed());
++                assert_eq!(black_box(old), black_box(new));
++            }
++            linear.sort_unstable();
++            indexed.sort_unstable();
++            println!("{clean}% covered: linear {:?} [{:?}, {:?}], indexed {:?} [{:?}, {:?}]",
++                linear[2], linear[0], linear[4], indexed[2], indexed[0], indexed[4]);
++        }
++    }
++
+     #[test]
+     fn the_parts_of_a_page_written_since_it_was_taken() {
+         let mut j = Journal {
+-- 
+2.56.0.windows.4
+
