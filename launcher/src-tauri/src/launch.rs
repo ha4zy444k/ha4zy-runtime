@@ -139,6 +139,8 @@ pub fn environment(cfg: &Config, specs: &system::Specs) -> Vec<(String, String)>
         // Written with the default keys by the engine the first time.
         set("VICTORY_MNK_BINDINGS", cfg.install_dir.join("bindings.ini").to_string_lossy().into_owned());
         set("VICTORY_MOUSE_CAPTURE", "1".into());
+        // One warped cursor sample feeds GameInput mouse and the virtual pad.
+        set("VICTORY_MOUSE_WARP", "1".into());
     }
     if o.english_keyboard {
         set("VICTORY_IME_ENGLISH", "1".into());

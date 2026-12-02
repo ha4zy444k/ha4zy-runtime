@@ -1,0 +1,168 @@
+From 474296b0d50f8aca92a3f084561c810d40d63eac Mon Sep 17 00:00:00 2001
+From: ha4zy444k <belovalexey874@gmail.com>
+Date: Wed, 2 Dec 2026 21:05:27 +0300
+Subject: [PATCH] fix(input): share one cursor sample with virtual pad
+
+---
+ crates/victory-hle/src/modules/gameinput.rs |   4 +-
+ crates/victory-hle/src/modules/mnk.rs       | 105 +++++++++++++++++++-
+ 2 files changed, 103 insertions(+), 6 deletions(-)
+
+diff --git a/crates/victory-hle/src/modules/gameinput.rs b/crates/victory-hle/src/modules/gameinput.rs
+index f2b43dc6..a54e0661 100644
+--- a/crates/victory-hle/src/modules/gameinput.rs
++++ b/crates/victory-hle/src/modules/gameinput.rs
+@@ -1319,7 +1319,9 @@ mod host {
+ 
+     impl Source for Host {
+         fn mouse(&mut self) -> Option<MouseState> {
+-            let delta = crate::modules::lifecycle::captured_mouse_delta()?;
++            let delta = crate::modules::lifecycle::captured_mouse_delta();
++            super::mnk::captured_delta(delta);
++            let delta = delta?;
+             let menu_open = victory_gpu::menu_open();
+             let buttons = if menu_open {
+                 0
+diff --git a/crates/victory-hle/src/modules/mnk.rs b/crates/victory-hle/src/modules/mnk.rs
+index 3346f7e2..1f23efe9 100644
+--- a/crates/victory-hle/src/modules/mnk.rs
++++ b/crates/victory-hle/src/modules/mnk.rs
+@@ -154,6 +154,20 @@ struct Mouse {
+     last: Option<Instant>,
+     last_motion: Option<Instant>,
+     centered: bool,
++    pending: [i64; 2],
++}
++thread_local! {
++    /// The GameInput poll's one cursor sample, shared with the virtual pad.
++    /// The poll reads the host cursor before it asks for the pad state.
++    static CAPTURED_DELTA: std::cell::Cell<Option<[i64; 2]>> = const { std::cell::Cell::new(None) };
++}
++
++pub(super) fn captured_delta(delta: Option<(i64, i64)>) {
++    CAPTURED_DELTA.with(|slot| slot.set(delta.map(|(x, y)| [x, y])));
++}
++
++fn take_captured_delta() -> Option<[i64; 2]> {
++    CAPTURED_DELTA.with(std::cell::Cell::take)
+ }
+ fn mouse() -> std::sync::MutexGuard<'static, Mouse> {
+     static STATE: OnceLock<Mutex<Mouse>> = OnceLock::new();
+@@ -187,6 +201,20 @@ fn recenter(hwnd: HWND) -> Option<[i32; 2]> {
+ }
+ 
+ impl Mouse {
++    fn collect(&mut self, delta: Option<[i64; 2]>) {
++        if self.centered && let Some(delta) = delta {
++            for (pending, value) in self.pending.iter_mut().zip(delta) {
++                *pending = pending.saturating_add(value);
++            }
++        }
++        self.centered = delta.is_some();
++    }
++
++    fn drain_delta(&mut self) -> [i32; 2] {
++        let pending = std::mem::take(&mut self.pending);
++        pending.map(|n| n.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
++    }
++
+     fn update_look(&mut self, delta: [i32; 2], now: Instant, elapsed: Duration, sensitivity: f32) {
+         if delta != [0, 0] {
+             self.last_motion = Some(now);
+@@ -245,14 +273,26 @@ pub(super) fn sample() -> Option<PadState> {
+     let elapsed = m
+         .last
+         .map_or(Duration::from_millis(8), |last| now.duration_since(last));
++    let captured = crate::modules::lifecycle::enabled("VICTORY_MOUSE_CAPTURE");
++    if captured {
++        m.collect(take_captured_delta());
++    }
+     if elapsed >= Duration::from_millis(8) {
+-        let displacement = recenter(hwnd);
+-        let delta = if m.centered {
+-            displacement.unwrap_or_default()
++        // The launcher enables mouse capture for this pad. Its GameInput
++        // sample has already read and warped the cursor in this poll; a
++        // second recenter would cancel part of the virtual mouse's motion.
++        let delta = if captured {
++            m.drain_delta()
+         } else {
+-            [0, 0]
++            let displacement = recenter(hwnd);
++            let delta = if m.centered {
++                displacement.unwrap_or_default()
++            } else {
++                [0, 0]
++            };
++            m.centered = displacement.is_some();
++            delta
+         };
+-        m.centered = displacement.is_some();
+         m.update_look(delta, now, elapsed, b.sensitivity);
+         m.last = Some(now);
+     }
+@@ -280,6 +320,61 @@ pub(super) fn sample() -> Option<PadState> {
+ mod tests {
+     use super::*;
+     #[test]
++    fn shared_cursor_sample_is_delivered_once_without_truncating_motion() {
++        captured_delta(Some((12, -7)));
++        assert_eq!(take_captured_delta(), Some([12, -7]));
++        assert_eq!(take_captured_delta(), None);
++        captured_delta(Some((i64::MAX, i64::MIN)));
++        assert_eq!(take_captured_delta(), Some([i64::MAX, i64::MIN]));
++        captured_delta(None);
++        assert_eq!(take_captured_delta(), None);
++    }
++
++    #[test]
++    fn captured_mouse_motion_survives_variable_frame_intervals() {
++        for fps in [10, 15, 20, 30, 60, 120] {
++            let mut mouse = Mouse::default();
++            mouse.collect(Some([0, 0])); // First capture establishes the center.
++            let mut total = [0i64; 2];
++            let mut delivered = [0i64; 2];
++            let frame_us = 1_000_000 / fps;
++            let mut next_frame_us = frame_us;
++            for poll in 1..=125 {
++                let delta = [poll % 5 + 1, -(poll % 3 + 1)];
++                mouse.collect(Some(delta));
++                total[0] += delta[0];
++                total[1] += delta[1];
++                if poll * 8_000 >= next_frame_us {
++                    // Delivery may occur on an uneven render schedule; it
++                    // must not change the sum of collected cursor motion.
++                    let got = mouse.drain_delta();
++                    delivered[0] += i64::from(got[0]);
++                    delivered[1] += i64::from(got[1]);
++                    next_frame_us += frame_us;
++                }
++            }
++            let got = mouse.drain_delta();
++            delivered[0] += i64::from(got[0]);
++            delivered[1] += i64::from(got[1]);
++            assert_eq!(delivered, total, "{fps} FPS");
++        }
++    }
++
++    #[test]
++    fn long_frame_and_refocus_do_not_lose_or_replay_motion() {
++        let mut mouse = Mouse::default();
++        mouse.collect(Some([0, 0]));
++        for _ in 0..30 {
++            mouse.collect(Some([3, -2]));
++        }
++        assert_eq!(mouse.drain_delta(), [90, -60]);
++        assert_eq!(mouse.drain_delta(), [0, 0]);
++        mouse.collect(None);
++        mouse.collect(Some([0, 0])); // First refocus sample has no motion.
++        mouse.collect(Some([7, 4]));
++        assert_eq!(mouse.drain_delta(), [7, 4]);
++    }
++    #[test]
+     fn continuous_motion_and_release() {
+         let mut m = Mouse::default();
+         let start = Instant::now();
+-- 
+2.56.0.windows.4
+
