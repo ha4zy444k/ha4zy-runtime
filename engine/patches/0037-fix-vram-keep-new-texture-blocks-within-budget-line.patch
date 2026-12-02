@@ -1,0 +1,56 @@
+From 92e2aa6931eb1741b70c58c881d75822b2248c5e Mon Sep 17 00:00:00 2001
+From: ha4zy444k <belovalexey874@gmail.com>
+Date: Wed, 2 Dec 2026 21:28:09 +0300
+Subject: [PATCH] fix(vram): keep new texture blocks within budget line
+
+---
+ crates/victory-gpu/src/resource.rs | 16 ++++++++++------
+ 1 file changed, 10 insertions(+), 6 deletions(-)
+
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index a4dd846d..06ffc387 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -1938,8 +1938,10 @@ const POOL_BLOCK: u64 = 64 << 20;
+ /// with the block, with what is kept for card copies of title buffers not
+ /// made yet and with what is still to come of render targets
+ /// ([`targets_to_come`]), stays within the queue's line ([`room_line`]).
+-/// Always while the textures the title fills hold less than their floor
+-/// ([`texture_floor_bytes`]), as [`room`]; and without the system's numbers.
++/// Without the system's numbers it admits a block. The texture floor in
++/// [`room`] may use free pieces of blocks already held, but must never force
++/// another 64 MiB block past this line: on an 8 GiB card with DLSS FG the
++/// floor remained unmet even when the DXGI budget was exhausted.
+ ///
+ /// The line and not the budget: the line is the budget less what is left
+ /// for what the host makes with no room test, and the queue and the sweep
+@@ -1949,13 +1951,10 @@ const POOL_BLOCK: u64 = 64 << 20;
+ /// seven minutes, the blocks were made in the first of them).
+ #[cfg(windows)]
+ pub(crate) fn block_room(memory: Option<[u64; 4]>) -> bool {
+-    use std::sync::atomic::Ordering::Relaxed;
+     let Some([budget, used, ..]) = memory else {
+         return true;
+     };
+-    let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+-    let room = filled < texture_floor_bytes(Some(budget))
+-        || block_fits(used, crate::shadow::card_room_kept() + targets_to_come(), room_line(budget));
++    let room = block_fits(used, crate::shadow::card_room_kept() + targets_to_come(), room_line(budget));
+     crate::pool::note_full(!room);
+     room
+ }
+@@ -5360,6 +5359,11 @@ float4 lit() : SV_Target { return 1.0; }
+         // To the byte.
+         assert!(block_fits(1000 * MB, 100 * MB, 1164 * MB));
+         assert!(!block_fits(1000 * MB, 100 * MB, 1164 * MB - 1));
++        // In the observed DLSS FG session the previous floor branch said a
++        // block may be made although 6839 + 64 + 66 + 1064 > 5451 MiB.
++        // Pool occupancy is not the KINDS counter used by that branch.
++        assert!(1600 * MB < texture_floor_bytes(Some(6813 * MB)));
++        assert!(!block_fits(6839 * MB, (66 + 1064) * MB, 5451 * MB));
+         // No block can be made: room while more than a block's worth is
+         // free in the blocks there are, whatever the card's use says.
+         let line = 9520 * MB;
+-- 
+2.56.0.windows.4
+
